@@ -58,6 +58,7 @@ _STATUS_ERROR_CODE_MAP: dict[int, str] = {
     status.HTTP_404_NOT_FOUND: "NOT_FOUND",
     status.HTTP_409_CONFLICT: "CONFLICT",
     status.HTTP_422_UNPROCESSABLE_CONTENT: "VALIDATION_ERROR",
+    status.HTTP_426_UPGRADE_REQUIRED: "APP_UPGRADE_REQUIRED",
     status.HTTP_429_TOO_MANY_REQUESTS: "RATE_LIMITED",
     status.HTTP_500_INTERNAL_SERVER_ERROR: "INTERNAL_ERROR",
 }
@@ -136,6 +137,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 message=message,
                 extra_fields=extra_fields,
             ),
+            headers=exc.headers,
         )
 
     async def _validation_exception_handler(

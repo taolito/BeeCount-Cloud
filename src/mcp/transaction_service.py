@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
 
 from ..config import get_settings
-from ..models import ReadTxProjection, UserAccountProjection, UserCategoryProjection
+from ..models import (
+    ReadTxProjection,
+    UserAccountProjection,
+    UserCategoryProjection,
+    UserTagProjection,
+)
 from .attachments import resolve_transaction_attachments
 from .datetime_utils import parse_transaction_datetime
 from .operations import execute_operation, find_operation, save_operation
@@ -53,14 +59,16 @@ def transaction_row(db, user, sync_id, ledger_id=None):
     return rows[0], next(led for led in ledgers if led.id == rows[0].ledger_id)
 
 
-async def prepare_transaction(user, ledger, raw, *, time_zone=None, existing=None):
+async def prepare_transaction(
+    user, ledger, raw, *, time_zone=None, existing=None, add_mcp_tag=True
+):
     from .tools import write_tools as wt
 
     partial = existing is not None
     kind = raw.get("tx_type") or (existing.tx_type if partial else "expense")
     if kind not in {"expense", "income", "transfer"}:
         raise ValueError("Invalid tx_type")
-    body = {"base_change_id": 0}
+    body: dict[str, Any] = {"base_change_id": 0}
     if not partial or raw.get("tx_type") is not None:
         body["tx_type"] = kind
     if not partial or raw.get("amount") is not None:
@@ -140,8 +148,24 @@ async def prepare_transaction(user, ledger, raw, *, time_zone=None, existing=Non
             body["attachments"] = resolve_transaction_attachments(
                 db, ledger_id=ledger.id, file_ids=raw["attachments"]
             )
-        if not partial or raw.get("tags") is not None:
-            tags = wt._merge_default_tag(raw.get("tags")) if not partial else list(raw["tags"])
+        explicit_ids = raw.get("tag_ids")
+        if explicit_ids is not None:
+            current_tags = dict(
+                db.execute(
+                    select(UserTagProjection.sync_id, UserTagProjection.name).where(
+                        UserTagProjection.user_id == ledger.user_id,
+                        UserTagProjection.sync_id.in_(explicit_ids),
+                    )
+                ).all()
+            )
+            ids = [tag_id for tag_id in dict.fromkeys(explicit_ids) if current_tags.get(tag_id)]
+            names = [current_tags[tag_id] for tag_id in ids]
+            body["tag_ids"] = ids
+            body["tags"] = wt._merge_default_tag(names) if not partial and add_mcp_tag else names
+        elif not partial or raw.get("tags") is not None:
+            tags = list(raw.get("tags") or [])
+            if not partial and add_mcp_tag:
+                tags = wt._merge_default_tag(tags)
             body["tags"] = tags
             body["tag_ids"] = wt._lookup_tag_sync_ids(
                 db, user_id=ledger.user_id, ledger_id=ledger.id, names=tags
@@ -149,7 +173,7 @@ async def prepare_transaction(user, ledger, raw, *, time_zone=None, existing=Non
     if kind != "transfer" and (
         not partial or any(raw.get(k) is not None for k in ("amount", "currency", "native_amount"))
     ):
-        amount = body.get("amount", existing.amount if partial else None)
+        amount = body["amount"] if "amount" in body else existing.amount
         currency = raw.get("currency") or (existing.currency_code if partial else None)
         if raw.get("native_amount") is not None:
             body.update(
@@ -183,14 +207,29 @@ async def prepare_transaction(user, ledger, raw, *, time_zone=None, existing=Non
 
 
 async def create_many(
-    user, *, transactions, ledger_id=None, time_zone=None, idempotency_key=None, single=False
+    user,
+    *,
+    transactions,
+    ledger_id=None,
+    time_zone=None,
+    idempotency_key=None,
+    single=False,
+    add_mcp_tag=True,
 ):
     from .tools import write_tools as wt
 
     if not transactions or len(transactions) > 200:
         raise ValueError("transactions must contain 1..200 entries")
     raw_request = dict(
-        transactions=transactions, ledger_id=ledger_id, time_zone=time_zone, single=single
+        transactions=[
+            {k: v for k, v in item.items() if k != "tag_ids" or v is not None}
+            if isinstance(item, dict)
+            else item
+            for item in transactions
+        ],
+        ledger_id=ledger_id,
+        time_zone=time_zone,
+        single=single,
     )
     key = idempotency_key or str(uuid4())
     if not isinstance(key, str) or not key.strip() or len(key) > 128:
@@ -234,21 +273,32 @@ async def create_many(
         for index, raw in enumerate(transactions):
             try:
                 item = BatchTransactionItem.model_validate(raw).model_dump()
-                normalized.append(await prepare_transaction(user, led, item, time_zone=time_zone))
+                normalized.append(
+                    await prepare_transaction(
+                        user, led, item, time_zone=time_zone, add_mcp_tag=add_mcp_tag
+                    )
+                )
             except ValueError as exc:
                 raise ValueError(f"transactions[{index}]: {exc}") from exc
-        with wt.SessionLocal() as db:
-            missing_tag = wt._is_tag_missing_in_ledger(
-                db, user_id=led.user_id, ledger_id=led.id, tag_name=wt._MCP_DEFAULT_TAG
-            )
-        if led.user_id == user.id and missing_tag:
-            await wt._ensure_mcp_tag(user, led.external_id)
-        if led.user_id == user.id:
+        if add_mcp_tag and led.user_id == user.id:
+            with wt.SessionLocal() as db:
+                missing_tag = wt._is_tag_missing_in_ledger(
+                    db, user_id=led.user_id, ledger_id=led.id, tag_name=wt._MCP_DEFAULT_TAG
+                )
+            if missing_tag:
+                await wt._ensure_mcp_tag(user, led.external_id)
             # Resolve tag IDs after creating the default tag, before freezing the operation.
             with wt.SessionLocal() as db:
-                for body in normalized:
-                    body["tag_ids"] = wt._lookup_tag_sync_ids(
-                        db, user_id=led.user_id, ledger_id=led.id, names=body.get("tags") or []
+                for body, raw in zip(normalized, transactions, strict=True):
+                    explicit_ids = isinstance(raw, dict) and raw.get("tag_ids") is not None
+                    names = [wt._MCP_DEFAULT_TAG] if explicit_ids else body.get("tags") or []
+                    resolved = wt._lookup_tag_sync_ids(
+                        db, user_id=led.user_id, ledger_id=led.id, names=names
+                    )
+                    body["tag_ids"] = (
+                        list(dict.fromkeys([*body["tag_ids"], *resolved]))
+                        if explicit_ids
+                        else resolved
                     )
         root = f"{get_settings().api_prefix}/write/ledgers/{led.external_id}/transactions"
         if single:

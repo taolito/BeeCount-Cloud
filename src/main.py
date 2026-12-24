@@ -24,8 +24,8 @@ from .logging_ring import install_ring_buffer
 from .metrics import metrics
 from .observability import configure_logging, install_request_middleware
 from .bootstrap_admin import ensure_admin
-from .routers import admin, attachments, auth, devices, pats, profile, read, sync, write, ws
-from .routers import admin_backup, mcp_calls, two_factor
+from .routers import admin, attachments, auth, devices, pats, profile, read, recurring, sync, write, ws
+from .routers import admin_backup, mcp_calls, notifications, two_factor
 from .routers import ai as ai_router
 from .routers import import_data as import_router
 from .routers import invites as invites_router
@@ -60,7 +60,8 @@ if settings.app_env != "development":
     if settings.has_wildcard_cors:
         raise RuntimeError("CORS_ORIGINS cannot contain wildcard '*' in non-development environments")
 
-from .version import __version__ as _beecount_cloud_version, APP_NAME as _beecount_cloud_name
+from . import version as _beecount_cloud_version_mod
+from .version import __version__ as _beecount_cloud_version
 
 app = FastAPI(
     title=settings.app_name,
@@ -74,7 +75,13 @@ app = FastAPI(
 # 状态下(登录页)也可能想告诉用户 server 版本。
 @app.get(f"{settings.api_prefix}/version")
 def public_version() -> dict:
-    return {"name": _beecount_cloud_name, "version": _beecount_cloud_version}
+    return {
+        "name": _beecount_cloud_version_mod.APP_NAME,
+        "version": _beecount_cloud_version_mod.__version__,
+        "min_app_version": _beecount_cloud_version_mod.MIN_APP_VERSION,
+        "recommended_app_version": _beecount_cloud_version_mod.RECOMMENDED_APP_VERSION,
+        "capabilities": ["transaction_move_v1", "recurring_rules_v1"],
+    }
 
 
 @app.get(f"{settings.api_prefix}/web-config")
@@ -83,6 +90,16 @@ def public_web_config() -> dict:
     return {"project_partnerships_enabled": get_settings().project_partnerships_enabled}
 
 app.state.ws_manager = WSConnectionManager()
+
+@app.on_event("startup")
+async def start_ws_relay() -> None:
+    app.state.ws_manager.start(engine.url)
+
+
+@app.on_event("shutdown")
+async def stop_ws_relay() -> None:
+    await app.state.ws_manager.stop()
+
 
 
 @app.on_event("startup")
@@ -122,6 +139,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 
@@ -204,6 +222,8 @@ app.include_router(read.router, prefix=f"{settings.api_prefix}/read", tags=["rea
 app.include_router(write.router, prefix=f"{settings.api_prefix}/write", tags=["write"])
 app.include_router(attachments.router, prefix=f"{settings.api_prefix}/attachments", tags=["attachments"])
 app.include_router(profile.router, prefix=f"{settings.api_prefix}/profile", tags=["profile"])
+app.include_router(recurring.router, prefix=settings.api_prefix, tags=["recurring-rules"])
+app.include_router(notifications.router, prefix=f"{settings.api_prefix}/notifications", tags=["notifications"])
 app.include_router(pats.router, prefix=f"{settings.api_prefix}/profile/pats", tags=["pats"])
 app.include_router(
     mcp_calls.router,
@@ -265,7 +285,7 @@ async def _stop_rag_index_refresh() -> None:  # noqa: B008
     if task is not None and not task.done():
         task.cancel()
 
-_static_dir = Path(settings.web_static_dir)
+_static_dir = Path(settings.web_static_dir).resolve()
 
 if _static_dir.exists():
     _index_file = _static_dir / "index.html"
@@ -282,8 +302,18 @@ if _static_dir.exists():
         if full_path.startswith(protected_prefixes):
             raise HTTPException(status_code=404, detail="Not found")
 
-        target = _static_dir / full_path
-        if target.exists() and target.is_file():
+        # full_path 是 percent-decode 之后、**未规范化**的请求路径:可能带 `..` / `.`
+        # 段,也可能以 `/` 开头(pathlib 遇到绝对路径会直接丢弃左侧的 _static_dir)。
+        # 必须先 resolve 再做目录边界校验,否则未登录即可读取 web root 之外的任意
+        # 文件(容器内即 /data 下的数据库、.jwt_secret、.initial_admin_password)。
+        target: Path | None
+        try:
+            target = (_static_dir / full_path).resolve()
+        except (OSError, RuntimeError, ValueError):  # 符号链接循环 / 空字节等
+            target = None
+        if target is None or not target.is_relative_to(_static_dir):
+            raise HTTPException(status_code=404, detail="Not found")
+        if target.is_file():
             return FileResponse(target)
         if _index_file.exists():
             return FileResponse(_index_file)
@@ -371,6 +401,42 @@ _MCP_LOG_RETENTION_DAYS = 30
 
 
 @app.on_event("startup")
+async def _start_pending_attachment_gc() -> None:
+    import asyncio
+
+    from .projection import expire_pending_attachment_gc
+
+    def prune() -> int:
+        with SessionLocal() as db:
+            processed = expire_pending_attachment_gc(db)
+            db.commit()
+            return processed
+
+    async def loop() -> None:
+        while True:
+            processed = 0
+            try:
+                processed = await asyncio.to_thread(prune)
+            except Exception:
+                logging.getLogger(__name__).exception("Pending attachment cleanup failed")
+            await asyncio.sleep(1 if processed == 128 else 300)
+
+    app.state.pending_attachment_gc_task = asyncio.create_task(loop())
+
+
+@app.on_event("shutdown")
+async def _stop_pending_attachment_gc() -> None:
+    import asyncio
+    from contextlib import suppress
+
+    task = getattr(app.state, "pending_attachment_gc_task", None)
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@app.on_event("startup")
 async def _start_mcp_log_retention() -> None:  # noqa: B008
     import asyncio
 
@@ -425,8 +491,15 @@ async def _log_sync_changes_size() -> None:  # noqa: B008
 
     try:
         with SessionLocal() as db:
+            # PostgreSQL length() accepts text/bytea, not JSON. Count UTF-8
+            # storage bytes on both databases, including non-ASCII payloads.
+            bytes_per_payload = (
+                "octet_length(CAST(payload_json AS TEXT))"
+                if db.get_bind().dialect.name == "postgresql"
+                else "length(CAST(payload_json AS BLOB))"
+            )
             row = db.execute(text(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(payload_json)), 0) AS bytes "
+                f"SELECT COUNT(*) AS n, COALESCE(SUM({bytes_per_payload}), 0) AS bytes "
                 "FROM sync_changes"
             )).first()
             if row is None:

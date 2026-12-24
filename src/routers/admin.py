@@ -11,7 +11,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
+from starlette.concurrency import run_in_threadpool
 
+from ..concurrency import lock_ledger_for_materialize
 from ..config import get_settings
 from ..database import get_db
 from ..deps import get_current_user, require_admin_user, require_any_scopes, require_scopes
@@ -512,6 +514,7 @@ def _orphan_to_schema(r: data_cleanup_svc.OrphanRecord) -> DataCleanupRecord:
         sync_id=r.sync_id,
         file_path=r.file_path,
         size_bytes=r.size_bytes,
+        can_clean=r.can_clean,
         extra=r.extra,
     )
 
@@ -564,7 +567,7 @@ def data_cleanup_clean(
     records = [_schema_to_orphan(r) for r in payload.records]
     # cleaner 内部每条 record commit / rollback,避免长事务持锁阻塞其他请求
     # (生产 SQLite + observability 中间件场景下尤其重要)。这里不再外层包事务。
-    result = data_cleanup_svc.clean(db, records)
+    result = data_cleanup_svc.clean(db, records, actor_user_id=_admin_user.id)
     return DataCleanupResult(
         success_count=result.success_count,
         failures=[
@@ -994,6 +997,7 @@ async def restore_backup(
     if ledger.user_id != current_user.id and not current_user.is_admin:
         raise HTTPException(status_code=404, detail="Ledger not found")
 
+    await run_in_threadpool(lock_ledger_for_materialize, db, ledger.id)
     payload = json.loads(backup.snapshot_json)
     sync_row = SyncChange(
         user_id=current_user.id,

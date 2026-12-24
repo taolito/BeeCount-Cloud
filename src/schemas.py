@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -98,6 +98,7 @@ class UserProfilePatchRequest(BaseModel):
     income_is_red: bool | None = None
     theme_primary_color: str | None = None
     appearance: dict | None = None
+    recording_category_sort: Literal["custom", "count", "recent"] | None = None
     ai_config: dict | None = None
     primary_currency: str | None = Field(default=None, pattern=r"^[A-Za-z]{3,8}$")
 
@@ -237,6 +238,10 @@ class DeviceOut(BaseModel):
 
 
 class SyncChangeIn(BaseModel):
+    operation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    # An explicit restore must identify the tombstone the user actually saw.
+    restore_after_change_id: int | None = Field(default=None, gt=0)
+    changed_fields: list[str] | None = None
     # user-global change(category/account/tag)在新协议下不依附 ledger,这里
     # 允许 None。老 mobile 会发当前 ledger_id —— server 按 entity_type 强制
     # 路由(参考 .docs/user-global-refactor/plan.md §3.2),不依赖 client 一定
@@ -254,17 +259,9 @@ class SyncChangeIn(BaseModel):
 
 
 class SyncPushRequest(BaseModel):
+    return_results: bool = False
     device_id: str
     changes: list[SyncChangeIn]
-
-
-class SyncPushResponse(BaseModel):
-    accepted: int
-    rejected: int
-    conflict_count: int = 0
-    conflict_samples: list[dict[str, Any]] = Field(default_factory=list)
-    server_cursor: int
-    server_timestamp: datetime
 
 
 class SyncChangeOut(BaseModel):
@@ -281,6 +278,23 @@ class SyncChangeOut(BaseModel):
     updated_by_device_id: str | None
     # 'user' / 'ledger'。SyncChange.scope 直接 round-trip。
     scope: str = "ledger"
+
+
+class SyncPushItemResult(BaseModel):
+    status: Literal["accepted", "conflict", "rejected"]
+    change_id: int | None = None
+    reason: str | None = None
+    winner: SyncChangeOut | None = None
+
+
+class SyncPushResponse(BaseModel):
+    results: list[SyncPushItemResult] | None = None
+    accepted: int
+    rejected: int
+    conflict_count: int = 0
+    conflict_samples: list[dict[str, Any]] = Field(default_factory=list)
+    server_cursor: int
+    server_timestamp: datetime
 
 
 class SyncPullResponse(BaseModel):
@@ -475,6 +489,7 @@ class DataCleanupRecord(BaseModel):
     sync_id: str | None = None
     file_path: str | None = None
     size_bytes: int | None = None
+    can_clean: bool = True
     extra: dict[str, Any] | None = None
 
 
@@ -555,6 +570,9 @@ class ReadTransactionOut(BaseModel):
     last_edited_by_avatar_version: int | None = None
 
 
+BillingDayRule = Literal["next_cycle", "current_cycle"]
+
+
 class ReadAccountOut(BaseModel):
     id: str
     name: str
@@ -572,6 +590,9 @@ class ReadAccountOut(BaseModel):
     credit_limit: float | None = None
     billing_day: int | None = None
     payment_due_day: int | None = None
+    # 信用卡账单日当天消费归属偏好('next_cycle' | 'current_cycle' | None);
+    # 未同步/未设置时为 None,Web 端回退默认 'next_cycle'。
+    billing_day_rule: str | None = None
     bank_name: str | None = None
     card_last_four: str | None = None
     # 账户隐藏(issue #240):只影响前端选择器/列表呈现,服务端不做任何统计
@@ -637,10 +658,22 @@ class ReadBudgetUsageItemOut(BaseModel):
     used: float
 
 
+class ReadBudgetReserveItemOut(BaseModel):
+    """One unposted occurrence, in the same calendar and currency as the budget."""
+    due_date: date
+    name: str
+    amount: float
+
+
 class ReadBudgetUsageOut(BaseModel):
     """`/ledgers/{id}/budgets/usage` 返回。周期窗口统一取账本 month_start_day
     (设计 D5:budget.start_day 弃用,所有 budget 共享同一周期),前端只用 used 数字。"""
     items: list[ReadBudgetUsageItemOut] = Field(default_factory=list)
+    # Optional, ledger-wide and separate from posted spending and category totals.
+    period_start: datetime | None = None
+    period_end: datetime | None = None
+    recurring_reserve: float | None = None
+    recurring_reserve_items: list[ReadBudgetReserveItemOut] | None = None
 
 
 class WorkspaceTransactionOut(ReadTransactionOut):
@@ -715,10 +748,21 @@ class WorkspaceAnalyticsSeriesItemOut(BaseModel):
     balance: float
 
 
-class WorkspaceAnalyticsCategoryRankOut(BaseModel):
+class WorkspaceAnalyticsSubCategoryRankOut(BaseModel):
+    category_id: str | None = None
     category_name: str
     total: float
     tx_count: int
+
+
+class WorkspaceAnalyticsCategoryRankOut(BaseModel):
+    category_id: str | None = None
+    category_name: str
+    total: float
+    tx_count: int
+    direct_total: float = 0.0
+    direct_tx_count: int = 0
+    sub_categories: list[WorkspaceAnalyticsSubCategoryRankOut] = Field(default_factory=list)
 
 
 class WorkspaceAnalyticsAnomalyAttributionOut(BaseModel):
@@ -874,6 +918,7 @@ class WriteAccountCreateRequest(WriteBaseRequest):
     credit_limit: float | None = None
     billing_day: int | None = Field(default=None, ge=1, le=31)
     payment_due_day: int | None = Field(default=None, ge=1, le=31)
+    billing_day_rule: BillingDayRule | None = None
     bank_name: str | None = None
     card_last_four: str | None = Field(default=None, max_length=8)
     # 账户隐藏(issue #240):新建一般为 false,留字段以备批量导入。写路径接线
@@ -890,6 +935,7 @@ class WriteAccountUpdateRequest(WriteBaseRequest):
     credit_limit: float | None = None
     billing_day: int | None = Field(default=None, ge=1, le=31)
     payment_due_day: int | None = Field(default=None, ge=1, le=31)
+    billing_day_rule: BillingDayRule | None = None
     bank_name: str | None = None
     card_last_four: str | None = Field(default=None, max_length=8)
     # None = 不改(PATCH exclude_unset)。写路径接线是 Task 4,本字段暂不生效。

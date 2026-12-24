@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from .services.category_icon import ensure_material_category_icon
 from .transaction_normalization import normalize_transaction_accounts
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ _ACCOUNT_OPTIONAL_FIELD_MAP: tuple[tuple[str, str, str], ...] = (
     ("credit_limit", "creditLimit", "float"),
     ("billing_day", "billingDay", "int"),
     ("payment_due_day", "paymentDueDay", "int"),
+    ("billing_day_rule", "billingDayRule", "billing_day_rule"),
     ("bank_name", "bankName", "str"),
     ("card_last_four", "cardLastFour", "str"),
     # 账户隐藏(issue #240):Web create/update 请求体带 hidden(bool)时才写;
@@ -128,6 +130,9 @@ def _apply_account_optional_fields(account: dict, payload: dict) -> None:
             # hidden 是投影里的 NOT NULL 布尔列,没有"清空"语义 —— 显式带
             # key 但 value 是 None 时按 False(未隐藏)处理,不留 null。
             account[snapshot_key] = bool(raw) if raw is not None else False
+        elif kind == "billing_day_rule":
+            s = _to_optional_str(raw)
+            account[snapshot_key] = s if s in ("next_cycle", "current_cycle") else None
         else:
             account[snapshot_key] = _to_optional_str(raw)
 
@@ -421,7 +426,7 @@ def update_transaction(snapshot: dict, tx_id: str, payload: dict) -> dict:
                 item.pop(snapshot_key, None)
             else:
                 item[snapshot_key] = str(value)
-    if "tags" in payload:
+    if "tags" in payload or "tag_ids" in payload:
         raw_tags = payload.get("tags")
         normalized = _normalize_tx_tags(raw_tags)
         logger.info(
@@ -434,7 +439,7 @@ def update_transaction(snapshot: dict, tx_id: str, payload: dict) -> dict:
             item["tags"] = normalized
     else:
         logger.info("update_transaction.tags tx_id=%s 'tags' key NOT in payload", tx_id)
-    if "tag_ids" in payload:
+    if "tag_ids" in payload or "tags" in payload:
         raw = payload.get("tag_ids")
         if isinstance(raw, list):
             tag_ids: list[str] = []
@@ -664,6 +669,7 @@ def create_category(snapshot: dict, payload: dict) -> tuple[dict, str]:
         "iconCloudFileId": payload.get("icon_cloud_file_id"),
         "iconCloudSha256": payload.get("icon_cloud_sha256"),
     }
+    category = ensure_material_category_icon(category)
     _set_category_parent(categories, category, payload, creating=True)
     _mark_entity_actor(category, payload, create=True)
     categories.append(category)
@@ -705,6 +711,9 @@ def update_category(snapshot: dict, category_id: str, payload: dict) -> dict:
             category[snapshot_key] = payload.get(req_key)
 
     _set_category_parent(categories, category, payload)
+    normalized_icon = ensure_material_category_icon(category)
+    if normalized_icon is not category:
+        category["icon"] = normalized_icon["icon"]
 
     new_name = str(category.get("name") or "").strip()
     new_kind = str(category.get("kind") or "").strip()

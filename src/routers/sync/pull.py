@@ -10,8 +10,38 @@ from __future__ import annotations
 
 from sqlalchemy import and_, or_
 
-from ._shared import *  # noqa: F401,F403 — 拉取所有 imports / helpers / router / constants
-
+from ...schemas import SyncAction
+from ...services.sync_health import observe_server_errors, record_recovery
+from ._shared import (
+    SCOPE_APP_WRITE,
+    SCOPE_WEB_READ,
+    Depends,
+    Device,
+    HTTPException,
+    Ledger,
+    Query,
+    ReadTxProjection,
+    Request,
+    Session,
+    SyncChange,
+    SyncChangeOut,
+    SyncCursor,
+    SyncPullResponse,
+    User,
+    cast,
+    datetime,
+    get_current_user,
+    get_db,
+    list_accessible_ledgers,
+    logger,
+    metrics,
+    require_any_scopes,
+    router,
+    select,
+    status,
+    sync_client_version_check,
+    timezone,
+)
 
 # user-scope change 在 pull 响应里的 ledger_id 用这个 sentinel 标识。mobile 端
 # 用同一字符串当 sync_cursors 的 ledger_external_id key,实现独立 cursor 跟踪。
@@ -20,15 +50,25 @@ USER_GLOBAL_LEDGER_SENTINEL = "__user_global__"
 
 @router.get("/pull", response_model=SyncPullResponse)
 def pull_changes(
+    request: Request,
     since: int = Query(default=0, ge=0),
     device_id: str | None = Query(default=None),
     limit: int = Query(default=1000, ge=1, le=5000),
+    restore_device_id: str | None = Query(default=None, description=(
+        "Device rebuilding its local database. Send instead of device_id on "
+        "every restore page, including when resuming from a saved cursor."
+    )),
     _scopes: set[str] = Depends(require_any_scopes(SCOPE_APP_WRITE, SCOPE_WEB_READ)),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SyncPullResponse:
     metrics.inc("beecount_sync_pull_requests_total")
-    heartbeat_updated = False
+    if restore_device_id is not None and device_id is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Supply only one device identifier")
+    restoring = since == 0 or restore_device_id is not None
+    device_id = restore_device_id if restore_device_id is not None else device_id
+    device: Device | None = None
     if device_id:
         device = db.scalar(
             select(Device).where(
@@ -41,8 +81,16 @@ def pull_changes(
             metrics.inc("beecount_sync_pull_failed_total")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid device")
         device.last_seen_at = datetime.now(timezone.utc)
-        heartbeat_updated = True
 
+    sync_client_version_check(request, device, db)
+
+    with observe_server_errors(db, device_id, "pull"):
+        return _pull_for_device(since, limit, device_id, current_user, db, restoring=restoring)
+
+
+def _pull_for_device(
+    since: int, limit: int, device_id: str | None, current_user: User, db: Session, *, restoring: bool,
+) -> SyncPullResponse:
     accessible = list_accessible_ledgers(db, user_id=current_user.id)
     ledger_ids = [lg.id for lg in accessible]
     # 无任何 ledger 的用户仍可能有 user-scope changes(场景理论上不存在,但
@@ -75,8 +123,10 @@ def pull_changes(
         .order_by(SyncChange.change_id.asc())
         .limit(limit + 1)
     )
-    if device_id:
-        query = query.where(SyncChange.updated_by_device_id != device_id)
+    if device_id and not restoring:
+        # Server-originated restores may have no device. They still belong
+        # in the usual incremental stream for every authorized client.
+        query = query.where(SyncChange.updated_by_device_id.is_distinct_from(device_id))
 
     rows = db.execute(query).all()
     has_more = len(rows) > limit
@@ -110,7 +160,7 @@ def pull_changes(
                 ledger_id=out_ledger_id,
                 entity_type=change.entity_type,
                 entity_sync_id=change.entity_sync_id,
-                action=cast("Any", change.action),
+                action=cast(SyncAction, change.action),
                 payload=change.payload_json,
                 updated_at=change.updated_at,
                 updated_by_device_id=change.updated_by_device_id,
@@ -141,8 +191,8 @@ def pull_changes(
                         updated_at=now,
                     )
                 )
-        db.commit()
-    elif heartbeat_updated:
+    if device_id:
+        record_recovery(db, device_id, "pull")
         db.commit()
 
     if changes:
