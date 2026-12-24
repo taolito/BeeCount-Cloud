@@ -13,10 +13,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from .concurrency import lock_pg_sync_stream
 from .database import Base
 
 
@@ -90,6 +92,15 @@ class User(Base):
     totp_enabled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class UserNotificationRead(Base):
+    __tablename__ = "user_notification_reads"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    notification_id: Mapped[str] = mapped_column(String(128), primary_key=True)
 
 
 class RecoveryCode(Base):
@@ -274,6 +285,19 @@ class Device(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class DeviceSyncFailure(Base):
+    """One pending failure streak per authenticated device and direction."""
+    __tablename__ = "device_sync_failures"
+
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), primary_key=True)
+    direction: Mapped[str] = mapped_column(String(4), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(String(36))
+    failure_count: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(32))
+    first_failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Ledger(Base):
     __tablename__ = "ledgers"
     __table_args__ = (UniqueConstraint("user_id", "external_id", name="uq_ledgers_user_external"),)
@@ -371,6 +395,13 @@ class SyncChange(Base):
     ledger: Mapped[Ledger | None] = relationship(back_populates="changes")
 
 
+@event.listens_for(SyncChange, "before_insert")
+def _lock_before_allocating_sync_cursor(mapper, connection, target) -> None:
+    # Applies to background jobs as well as App/Web writes. No later cursor
+    # becomes visible while this transaction still owns an uncommitted number.
+    lock_pg_sync_stream(connection)
+
+
 Index("idx_sync_changes_user_cursor", SyncChange.user_id, SyncChange.change_id)
 Index("idx_sync_changes_ledger_cursor", SyncChange.ledger_id, SyncChange.change_id)
 Index(
@@ -387,6 +418,21 @@ Index(
     SyncChange.scope,
     SyncChange.change_id,
 )
+
+
+class SyncOperationReceipt(Base):
+    """Durable acknowledgement. Entity deletion may compact the original event body."""
+
+    __tablename__ = "sync_operation_receipts"
+
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # Preserve the original identifiers even after a ledger or event has gone away.
+    change_id: Mapped[int] = mapped_column(BigInteger)
+    ledger_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    entity_type: Mapped[str] = mapped_column(String(64))
+    entity_sync_id: Mapped[str] = mapped_column(String(255))
+    action: Mapped[str] = mapped_column(String(16))
 
 
 class SyncCursor(Base):
@@ -417,6 +463,26 @@ class SyncPushIdempotency(Base):
     response_json: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class TransactionMoveReceipt(Base):
+    __tablename__ = "transaction_move_receipts"
+
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    result_json: Mapped[dict] = mapped_column(JSON)
+
+
+class TransactionMoveRetirement(Base):
+    __tablename__ = "transaction_move_retirements"
+
+    ledger_id: Mapped[str] = mapped_column(
+        ForeignKey("ledgers.id", ondelete="CASCADE"), primary_key=True
+    )
+    sync_id: Mapped[str] = mapped_column(String(255), primary_key=True)
 
 
 class BackupSnapshot(Base):
@@ -542,6 +608,9 @@ class ReadTxProjection(Base):
     tags_csv: Mapped[str | None] = mapped_column(Text, nullable=True)
     tag_sync_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     attachments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Files temporarily absent while a device is still uploading the rest of this transaction.
+    pending_attachment_gc_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attachment_gc_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     tx_index: Mapped[int] = mapped_column(Integer, default=0)
     created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     last_edited_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -640,6 +709,10 @@ class UserAccountProjection(Base):
     credit_limit: Mapped[float | None] = mapped_column(Float, nullable=True)
     billing_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payment_due_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 信用卡账单日当天消费归属偏好('next_cycle' | 'current_cycle' | None)。
+    # 与 App 端 CreditBillingDayRule 枚举值一致;未同步或未设置时为 NULL,
+    # Web 端按默认 'next_cycle'(计入下期)回退。
+    billing_day_rule: Mapped[str | None] = mapped_column(String(32), nullable=True)
     bank_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     card_last_four: Mapped[str | None] = mapped_column(String(8), nullable=True)
     source_change_id: Mapped[int] = mapped_column(BigInteger, default=0)
@@ -780,6 +853,8 @@ class BackupSchedule(Base):
     name: Mapped[str] = mapped_column(String(128))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     cron_expr: Mapped[str] = mapped_column(String(64))  # 5-field crontab
+    # Scheduler reloads and ordinary metadata edits must not move the first expected run.
+    cron_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=utcnow)
     retention_days: Mapped[int] = mapped_column(Integer, default=30)
     include_attachments: Mapped[bool] = mapped_column(Boolean, default=True)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -848,3 +923,13 @@ class BackupRunTarget(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     bytes_transferred: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class WebSocketFrame(Base):
+    __tablename__ = "ws_relay_frames"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36))
+    payload: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

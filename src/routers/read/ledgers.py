@@ -4,8 +4,15 @@
 都是以账本为主键的 projection 查询,不做跨账本聚合。"""
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from fastapi import HTTPException, Query
 from sqlalchemy import false as sa_false
 
+from ...money import round_currency_amount
+from ...schemas import ReadBudgetUsageOut
 from ._shared import *  # noqa: F401,F403 — imports + helpers + router
 
 
@@ -45,7 +52,8 @@ def list_ledgers(
         # 后 ~1ms,偶发 cold miss 50ms 可接受;list_ledgers 本身调用频率低。
         currency = ledger.currency or "CNY"
         ledger_name = _resolve_ledger_name(db, ledger=ledger)
-        tx_count, income_total, expense_total, balance_all, _ = _projection_totals(db, ledger.id)
+        tx_count, income_total, expense_total, balance_all, _ = _projection_totals(
+            db, ledger.id, currency)
         now = datetime.now(timezone.utc)
         member_count = count_ledger_members(db, ledger_id=ledger.id)
         effective_role = role or ("owner" if ledger.user_id == current_user.id else "viewer")
@@ -212,7 +220,8 @@ def get_ledger(
     )
     currency = ledger.currency or "CNY"
     ledger_name = _resolve_ledger_name(db, ledger=ledger)
-    tx_count, income_total, expense_total, balance_all, _ = _projection_totals(db, ledger.id)
+    tx_count, income_total, expense_total, balance_all, _ = _projection_totals(
+        db, ledger.id, currency)
     source_change_id = _get_latest_change_id(db, ledger_id=ledger.id)
     now = datetime.now(timezone.utc)
     # 共享账本 Phase 1:member_count 从 ledger_members 表实时数。is_shared = count > 1。
@@ -391,6 +400,7 @@ def list_accounts(
             credit_limit=row.credit_limit,
             billing_day=row.billing_day,
             payment_due_day=row.payment_due_day,
+            billing_day_rule=row.billing_day_rule,
             bank_name=row.bank_name,
             card_last_four=row.card_last_four,
             hidden=row.hidden,
@@ -527,9 +537,13 @@ def list_budgets(
 @router.get(
     "/ledgers/{ledger_external_id}/budgets/usage",
     response_model=ReadBudgetUsageOut,
+    response_model_exclude_unset=True,
 )
 def list_budgets_usage(
     ledger_external_id: str,
+    include_recurring: bool = False,
+    tz_offset_minutes: Annotated[int, Query(ge=-720, le=840)] = 0,
+    time_zone: Annotated[str | None, Query(max_length=100)] = None,
     _scopes: set[str] = Depends(_READ_SCOPE_DEP),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -579,7 +593,20 @@ def list_budgets_usage(
     # 与 mobile local_budget_repository 同口径)
     period_day = ledger.month_start_day or 1
 
+    # The reserve switch must never move posted spending between periods.
+    # Legacy callers (including the MCP reader) omit the offset and keep UTC.
+    try:
+        zone = ZoneInfo(time_zone) if time_zone else timezone(timedelta(minutes=tz_offset_minutes))
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid time zone") from exc
+    now = now.astimezone(zone)
     start, end = _current_period_range(period_day, now)
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+    if include_recurring:
+        from ...recurring_budget import recurring_reserve, reserve_cursor
+
+        cursor = reserve_cursor(db, ledger.id, end)
 
     items: list[ReadBudgetUsageItemOut] = []
     for b in dedup.values():
@@ -607,9 +634,22 @@ def list_budgets_usage(
             ids = [b.category_sync_id, *child_ids]
             base_q = base_q.where(ReadTxProjection.category_sync_id.in_(ids))
 
-        used = float(db.scalar(base_q) or 0.0)
+        # 尾差修整(issue #165):SQLite REAL SUM 直出会有分以下尾差,
+        # 预算用量按账本币种精度舍入后再返回。
+        used = round_currency_amount(float(db.scalar(base_q) or 0.0), ledger.currency)
         items.append(ReadBudgetUsageItemOut(budget_id=b.sync_id, used=abs(used)))
 
+    if include_recurring:
+        estimate = recurring_reserve(db, ledger, start, end, zone=zone)
+        # READ COMMITTED can see a posting between the SUM and the rule query.
+        # Withhold this estimate rather than mix snapshots or lock the scheduler.
+        if cursor != reserve_cursor(db, ledger.id, end):
+            estimate = None
+        total, pending = estimate if estimate is not None else (None, None)
+        return ReadBudgetUsageOut(
+            items=items, period_start=start, period_end=end,
+            recurring_reserve=total, recurring_reserve_items=pending,
+        )
     return ReadBudgetUsageOut(items=items)
 
 
