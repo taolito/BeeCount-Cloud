@@ -13,7 +13,7 @@ import {
 } from '@beecount/web-features'
 import { fromLocalInput } from './components/cmdk-ai/TxDraftList'
 import { showTransactionTimeOf } from './hooks/useShowTransactionTime'
-import { dictionaries } from './i18n'
+import { dictionaries } from './i18n/all'
 
 // #166:交易时间的输入 / 回显 / 展示都到秒,列表行跟随「显示交易时间」偏好。
 // 所有断言都针对固定时区,不依赖跑测试的机器时区。

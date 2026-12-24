@@ -15,7 +15,7 @@ import {
 } from '@beecount/web-features'
 import { describe, expect, it, vi } from 'vitest'
 
-import { dictionaries } from './i18n'
+import { dictionaries } from './i18n/all'
 
 function localIso(
   year: number,
