@@ -2,6 +2,7 @@ import logging
 
 from fastapi import APIRouter, Query, WebSocket
 from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 from ..database import SessionLocal
 from ..models import User
@@ -10,6 +11,11 @@ from ..security import SCOPE_APP_WRITE, SCOPE_WEB_WRITE, decode_token
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _user_exists(user_id: str) -> bool:
+    with SessionLocal() as db:
+        return db.scalar(select(User.id).where(User.id == user_id)) is not None
 
 
 @router.websocket("/ws")
@@ -39,11 +45,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
         await websocket.close(code=1008)
         return
 
-    # with 语义:握手期查询抛错(池超时 / 库锁)时也要把连接还回池里,
-    # 否则每个失败的握手都会永久吞掉一条连接,池打满后整站请求排队到超时。
-    with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.id == user_id))
-    if user is None:
+    if not await run_in_threadpool(_user_exists, user_id):
         await websocket.close(code=1008)
         return
 
